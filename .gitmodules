@@ -5,7 +5,7 @@
 [submodule "client"]
 	path = packages/client
 	url = https://github.com/ProjectNexusHQ/gryt-client.git
-	branch = main
+	branch = nos-party-chat
 [submodule "site"]
 	path = packages/site
 	url = https://github.com/Gryt-chat/site.git
