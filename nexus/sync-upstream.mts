@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import type { SpawnSyncOptionsWithStringEncoding } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -83,11 +83,12 @@ function buildClient(directory: string, runDir: string) {
   const env = {
     ...process.env,
     COREPACK_HOME: join(cache, 'corepack'), npm_config_cache: join(cache, 'npm-cache'),
+    npm_config_registry: 'https://registry.npmjs.org',
     ELECTRON_SKIP_BINARY_DOWNLOAD: '1', VITE_GRYT_NOS_SERVER: '',
   }
   const node = (args: string[]) => execute(process.execPath, args, { cwd: directory, env })
   node([corepack, 'yarn@1.22.22', 'install', '--frozen-lockfile', '--ignore-scripts', '--non-interactive',
-    '--cache-folder', join(cache, 'gryt-yarn-cache')])
+    '--registry', env.npm_config_registry, '--network-timeout', '120000', '--cache-folder', join(cache, 'gryt-yarn-cache')])
   node(['node_modules/typescript/bin/tsc', '-b', '--pretty', 'false'])
   const dist = join(runDir, 'client-dist')
   node(['node_modules/vite/bin/vite.js', 'build', '--outDir', dist])
@@ -95,22 +96,13 @@ function buildClient(directory: string, runDir: string) {
   return node([smoke, directory, dist, browser])
 }
 
-function update(workDir: string, stageOnly: boolean, checkOnly: boolean) {
-  const { content } = github<{ content: string }>(`repos/${fork}/contents/${pinPath}?ref=${integration}`)
-  const pin = JSON.parse(Buffer.from(content, 'base64').toString('utf8'))
-  const release = github<{ tag_name: string; draft: boolean; prerelease: boolean }>(`repos/${upstream}/releases/latest`)
-  if (release.draft || release.prerelease) throw new Error('Expected a published stable Gryt release')
-  const tag = release.tag_name
-  if (!newer(tag, pin.tag)) {
-    console.log(`Gryt source is current at ${pin.tag}.`)
-    return
-  }
-  if (checkOnly) {
-    console.log(`Stable Gryt ${tag} is available. The current source pin is ${pin.tag}.`)
-    return
-  }
+interface SourcePin {
+  tag: string
+  commit: string
+  client: string
+}
 
-  mkdirSync(workDir, { recursive: true })
+function prepare(workDir: string, tag: string, pin: SourcePin): string {
   const runDir = mkdtempSync(join(workDir, `${tag}-`))
   console.log(`Preparing Gryt ${tag} in ${runDir}`)
   const umbrella = clone(fork, integration, 'gryt', runDir)
@@ -139,9 +131,68 @@ function update(workDir: string, stageOnly: boolean, checkOnly: boolean) {
   git(umbrella, 'add', '--', pinPath)
   git(umbrella, 'diff', '--cached', '--check')
   git(umbrella, 'commit', '-m', `Advance the Gryt source to ${tag} [skip ci]`)
+  return runDir
+}
 
+function preparedCandidate(workDir: string, tag: string, current: SourcePin) {
+  const expected = github<{ sha: string }>(`repos/${upstream}/commits/${tag}`).sha
+  const forkHead = github<{ object: { sha: string } }>(`repos/${fork}/git/ref/heads/${integration}`).object.sha
+  const clientHead = github<{ object: { sha: string } }>(`repos/${forkClient}/git/ref/heads/${integration}`).object.sha
+  for (const entry of readdirSync(workDir, { withFileTypes: true }).reverse()) {
+    if (!entry.isDirectory() || !entry.name.startsWith(`${tag}-`)) continue
+    const runDir = join(workDir, entry.name)
+    const umbrella = join(runDir, 'gryt')
+    const client = join(runDir, 'client')
+    try {
+      const pin = JSON.parse(readFileSync(join(umbrella, pinPath), 'utf8')) as SourcePin
+      if (pin.tag !== tag || pin.commit !== expected) continue
+      if (git(umbrella, 'remote', 'get-url', 'origin') !== gitUrl(fork) ||
+          git(client, 'remote', 'get-url', 'origin') !== gitUrl(forkClient)) continue
+      if (git(umbrella, 'status', '--porcelain', '--untracked-files=no') ||
+          git(client, 'status', '--porcelain', '--untracked-files=no')) continue
+      requireAncestor(umbrella, forkHead, head(umbrella))
+      requireAncestor(umbrella, current.commit, expected)
+      requireAncestor(client, clientHead, head(client))
+      requireAncestor(client, pin.client, head(client))
+      if (git(umbrella, 'ls-tree', expected, 'packages/client') !== `160000 commit ${pin.client}\tpackages/client` ||
+          git(umbrella, 'ls-tree', 'HEAD', 'packages/client') !== `160000 commit ${head(client)}\tpackages/client`) continue
+      return runDir
+    } catch {
+      // An interrupted checkout can lack its pin, commit objects, or working files.
+      // Leave it available for diagnosis and prepare a complete candidate instead.
+    }
+  }
+  return null
+}
+
+function update(workDir: string, stageOnly: boolean, checkOnly: boolean) {
+  const { content } = github<{ content: string }>(`repos/${fork}/contents/${pinPath}?ref=${integration}`)
+  const current = JSON.parse(Buffer.from(content, 'base64').toString('utf8')) as SourcePin
+  const release = github<{ tag_name: string; draft: boolean; prerelease: boolean }>(`repos/${upstream}/releases/latest`)
+  if (release.draft || release.prerelease) throw new Error('Expected a published stable Gryt release')
+  const tag = release.tag_name
+  if (!newer(tag, current.tag)) {
+    console.log(`Gryt source is current at ${current.tag}.`)
+    return
+  }
+  if (checkOnly) {
+    console.log(`Stable Gryt ${tag} is available. The current source pin is ${current.tag}.`)
+    return
+  }
+
+  mkdirSync(workDir, { recursive: true })
+  const runDir = preparedCandidate(workDir, tag, current) ?? prepare(workDir, tag, current)
+  const umbrella = join(runDir, 'gryt')
+  const client = join(runDir, 'client')
+  const pin = JSON.parse(readFileSync(join(umbrella, pinPath), 'utf8')) as SourcePin
+  const services = ['packages/server', 'packages/sfu', 'packages/image-worker']
+  if (git(umbrella, 'ls-tree', 'HEAD', ...services) !== git(umbrella, 'ls-tree', pin.commit, ...services)) {
+    throw new Error('The candidate lost the upstream signaling, media, or image worker pins')
+  }
+  console.log(`Building the Gryt ${tag} candidate at ${runDir}`)
   console.log(buildClient(client, runDir))
-  writeFileSync(join(runDir, 'verified.json'), JSON.stringify({ tag, source, clientSource, clientCommit, umbrellaCommit: head(umbrella) }, null, 2) + '\n')
+  const receipt = { tag, source: pin.commit, clientSource: pin.client, clientCommit: head(client), umbrellaCommit: head(umbrella) }
+  writeFileSync(join(runDir, 'verified.json'), JSON.stringify(receipt, null, 2) + '\n')
   if (stageOnly) {
     console.log(`Verified Gryt ${tag} source update staged at ${runDir}.`)
     return

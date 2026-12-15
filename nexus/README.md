@@ -10,4 +10,6 @@ Set `NEXUS_GRYT_COREPACK` to the path of the Corepack JavaScript entry point and
 2. Run `node nexus/sync-upstream.mts <working-directory> --stage-only` to build and check a candidate in the working directory.
 3. Run `node nexus/sync-upstream.mts <working-directory>` to publish a verified source update. The verified candidate has a `verified.json` receipt. A merge conflict or failed check stops the update and leaves the candidate available for review.
 
+The build installs the locked package versions from the npm registry and verifies their recorded integrity. A retry reuses an intact prepared candidate when it still matches the upstream release and both fork branches.
+
 Deploy Party Chat through the configured Nexus OS client host after testing the matching signaling and media services. [Client hosting guide](https://github.com/ProjectNexusHQ/gryt-client/blob/nos-party-chat/NEXUS-PARTY-CHAT.md) · [Gryt upstream releases](https://github.com/Gryt-chat/gryt/releases)
